@@ -1,1 +1,1 @@
-web: gunicorn app:app --bind 0.0.0.0:$PORT
+web: gunicorn --workers 1 --threads 8 --timeout 60 --keep-alive 5 --preload app:app
