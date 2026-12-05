@@ -1,183 +1,284 @@
-import os
-import sqlite3
-from datetime import datetime
-from werkzeug.utils import secure_filename
-from flask import Flask, render_template, request, redirect, url_for, flash, jsonify
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-UPLOAD_FOLDER = os.path.join(BASE_DIR, "static", "uploads")
-DB_PATH = os.path.join(BASE_DIR, "database.db")
-ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "gif"}
-
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+import sqlite3, secrets, hashlib, datetime, os
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "arac-kiralama-secret")
-app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
-app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
+CORS(app)
+DB = os.environ.get('BOZTEK_DB', 'boztek.db')
 
 
-def allowed_file(filename: str) -> bool:
-    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+def con():
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    return c
 
 
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+def now():
+    return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def make_token():
+    return secrets.token_urlsafe(32)
+
+
+def make_qr_secret():
+    return secrets.token_urlsafe(24)
+
+
+def qr_text(person_id, qr_secret):
+    # QR içine yalnızca bu güvenli metin konur. Düz ID artık kabul edilmez.
+    return f"BOZTEKQR|person_id={person_id}|qr_token={qr_secret}"
 
 
 def init_db():
-    conn = get_db()
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS cars (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            brand TEXT NOT NULL,
-            model TEXT NOT NULL,
-            plate TEXT,
-            year TEXT,
-            daily_price REAL NOT NULL,
-            status TEXT NOT NULL DEFAULT 'Müsait',
-            image TEXT,
-            created_at TEXT NOT NULL
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS reservations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            car_id INTEGER NOT NULL,
-            customer_name TEXT NOT NULL,
-            phone TEXT,
-            start_date TEXT,
-            end_date TEXT,
-            note TEXT,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(car_id) REFERENCES cars(id)
-        )
-    """)
-    conn.commit()
-    conn.close()
+    db = con()
+    db.execute('''CREATE TABLE IF NOT EXISTS personnel (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        full_name TEXT NOT NULL,
+        username TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL,
+        department TEXT DEFAULT '',
+        salary REAL DEFAULT 0,
+        total_advance REAL DEFAULT 0,
+        annual_leave_remaining INTEGER DEFAULT 14,
+        active INTEGER DEFAULT 1,
+        login_token TEXT,
+        qr_secret TEXT UNIQUE,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )''')
+    db.execute('''CREATE TABLE IF NOT EXISTS attendance (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )''')
+    db.execute('''CREATE TABLE IF NOT EXISTS leave_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id INTEGER NOT NULL,
+        start_date TEXT,
+        end_date TEXT,
+        note TEXT,
+        status TEXT DEFAULT 'Bekliyor',
+        created_at TEXT NOT NULL
+    )''')
+    db.execute('''CREATE TABLE IF NOT EXISTS notifications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id INTEGER NOT NULL,
+        event_type TEXT,
+        message TEXT,
+        created_at TEXT NOT NULL
+    )''')
+    db.commit()
+
+    # Eski kayıtlarda qr_secret yoksa üret.
+    rows = db.execute("SELECT id FROM personnel WHERE qr_secret IS NULL OR qr_secret='' ").fetchall()
+    for r in rows:
+        db.execute('UPDATE personnel SET qr_secret=? WHERE id=?', (make_qr_secret(), r['id']))
+    db.commit()
+
+    # Test için personel yoksa iki demo personel oluştur.
+    if db.execute('SELECT COUNT(*) c FROM personnel').fetchone()['c'] == 0:
+        demo = [
+            ('Ahmet Yılmaz', 'ahmet', '1234', 'Servis', 30000, 0, 14),
+            ('Mehmet Kaya', 'mehmet', '1234', 'Teknik', 32000, 0, 14),
+        ]
+        for d in demo:
+            db.execute('''INSERT INTO personnel
+                (full_name, username, password, department, salary, total_advance, annual_leave_remaining, qr_secret)
+                VALUES (?,?,?,?,?,?,?,?)''', (*d, make_qr_secret()))
+        db.commit()
+    db.close()
 
 
-@app.before_request
-def setup_database():
-    init_db()
+def person_json(p):
+    return {
+        'id': p['id'],
+        'full_name': p['full_name'],
+        'username': p['username'],
+        'department': p['department'] or '',
+        'salary': p['salary'] or 0,
+        'total_advance': p['total_advance'] or 0,
+        'remaining_salary': (p['salary'] or 0) - (p['total_advance'] or 0),
+        'annual_leave_remaining': p['annual_leave_remaining'] or 0,
+        'active': bool(p['active']),
+    }
 
 
-@app.route("/health")
-def health():
-    return jsonify({"ok": True, "time": datetime.now().isoformat()})
+def get_logged_person(db):
+    token = request.values.get('token', '').strip()
+    if not token:
+        return None
+    return db.execute('SELECT * FROM personnel WHERE login_token=? AND active=1', (token,)).fetchone()
 
 
-@app.route("/")
-def index():
-    conn = get_db()
-    cars = conn.execute("SELECT * FROM cars ORDER BY id DESC").fetchall()
-    reservations = conn.execute("""
-        SELECT reservations.*, cars.brand, cars.model, cars.plate
-        FROM reservations
-        JOIN cars ON cars.id = reservations.car_id
-        ORDER BY reservations.id DESC
-        LIMIT 30
-    """).fetchall()
-    conn.close()
-    return render_template("index.html", cars=cars, reservations=reservations)
-
-
-@app.route("/add", methods=["POST"])
-def add_car():
-    brand = request.form.get("brand", "").strip()
-    model = request.form.get("model", "").strip()
-    plate = request.form.get("plate", "").strip()
-    year = request.form.get("year", "").strip()
-    daily_price = request.form.get("daily_price", "0").replace(",", ".").strip()
-    status = request.form.get("status", "Müsait")
-    image_file = request.files.get("image")
-
-    if not brand or not model:
-        flash("Marka ve model zorunlu.")
-        return redirect(url_for("index"))
-
+def extract_qr(qr_raw):
+    raw = (qr_raw or '').strip()
+    if not raw.startswith('BOZTEKQR|'):
+        return None, None
+    parts = {}
+    for part in raw.split('|'):
+        if '=' in part:
+            k, v = part.split('=', 1)
+            parts[k.strip()] = v.strip()
     try:
-        daily_price_value = float(daily_price)
-    except ValueError:
-        flash("Günlük fiyat sayı olmalı.")
-        return redirect(url_for("index"))
-
-    image_name = None
-    if image_file and image_file.filename:
-        if not allowed_file(image_file.filename):
-            flash("Sadece jpg, jpeg, png, webp veya gif yükleyebilirsin.")
-            return redirect(url_for("index"))
-        safe_name = secure_filename(image_file.filename)
-        image_name = f"{int(datetime.now().timestamp())}_{safe_name}"
-        image_file.save(os.path.join(app.config["UPLOAD_FOLDER"], image_name))
-
-    conn = get_db()
-    conn.execute("""
-        INSERT INTO cars (brand, model, plate, year, daily_price, status, image, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (brand, model, plate, year, daily_price_value, status, image_name, datetime.now().strftime("%Y-%m-%d %H:%M")))
-    conn.commit()
-    conn.close()
-    return redirect(url_for("index"))
+        return int(parts.get('person_id', '0')), parts.get('qr_token', '')
+    except Exception:
+        return None, None
 
 
-@app.route("/status/<int:car_id>/<status>")
-def change_status(car_id, status):
-    allowed_statuses = ["Müsait", "Kirada", "Bakımda"]
-    if status not in allowed_statuses:
-        status = "Müsait"
-    conn = get_db()
-    conn.execute("UPDATE cars SET status=? WHERE id=?", (status, car_id))
-    conn.commit()
-    conn.close()
-    return redirect(url_for("index"))
+@app.route('/')
+def home():
+    return jsonify(status='ok', app='Boztek Server', qr='secure_person_qr_enabled')
 
 
-@app.route("/delete/<int:car_id>")
-def delete_car(car_id):
-    conn = get_db()
-    car = conn.execute("SELECT image FROM cars WHERE id=?", (car_id,)).fetchone()
-    conn.execute("DELETE FROM reservations WHERE car_id=?", (car_id,))
-    conn.execute("DELETE FROM cars WHERE id=?", (car_id,))
-    conn.commit()
-    conn.close()
-
-    if car and car["image"]:
-        image_path = os.path.join(UPLOAD_FOLDER, car["image"])
-        if os.path.exists(image_path):
-            try:
-                os.remove(image_path)
-            except OSError:
-                pass
-    return redirect(url_for("index"))
-
-
-@app.route("/reserve/<int:car_id>", methods=["POST"])
-def reserve(car_id):
-    customer_name = request.form.get("customer_name", "").strip()
-    phone = request.form.get("phone", "").strip()
-    start_date = request.form.get("start_date", "").strip()
-    end_date = request.form.get("end_date", "").strip()
-    note = request.form.get("note", "").strip()
-
-    if not customer_name:
-        flash("Müşteri adı zorunlu.")
-        return redirect(url_for("index"))
-
-    conn = get_db()
-    conn.execute("""
-        INSERT INTO reservations (car_id, customer_name, phone, start_date, end_date, note, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-    """, (car_id, customer_name, phone, start_date, end_date, note, datetime.now().strftime("%Y-%m-%d %H:%M")))
-    conn.execute("UPDATE cars SET status='Kirada' WHERE id=?", (car_id,))
-    conn.commit()
-    conn.close()
-    return redirect(url_for("index"))
+@app.route('/api/employee-login')
+def employee_login():
+    username = request.args.get('username', '').strip()
+    password = request.args.get('password', '').strip()
+    db = con()
+    p = db.execute('SELECT * FROM personnel WHERE username=? AND password=? AND active=1', (username, password)).fetchone()
+    if not p:
+        db.close()
+        return jsonify(status='error', message='Kullanıcı adı veya şifre hatalı')
+    token = make_token()
+    db.execute('UPDATE personnel SET login_token=? WHERE id=?', (token, p['id']))
+    db.commit()
+    p = db.execute('SELECT * FROM personnel WHERE id=?', (p['id'],)).fetchone()
+    out = jsonify(status='ok', token=token, person=person_json(p))
+    db.close()
+    return out
 
 
-if __name__ == "__main__":
-    init_db()
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+@app.route('/api/employee-me')
+def employee_me():
+    db = con()
+    p = get_logged_person(db)
+    if not p:
+        db.close()
+        return jsonify(status='error', message='Oturum geçersiz')
+    out = jsonify(status='ok', person=person_json(p))
+    db.close()
+    return out
+
+
+@app.route('/api/my-qr')
+def my_qr():
+    db = con()
+    p = get_logged_person(db)
+    if not p:
+        db.close()
+        return jsonify(status='error', message='Oturum geçersiz')
+    if not p['qr_secret']:
+        secret = make_qr_secret()
+        db.execute('UPDATE personnel SET qr_secret=? WHERE id=?', (secret, p['id']))
+        db.commit()
+        p = db.execute('SELECT * FROM personnel WHERE id=?', (p['id'],)).fetchone()
+    out = jsonify(status='ok', person_id=p['id'], qr_text=qr_text(p['id'], p['qr_secret']))
+    db.close()
+    return out
+
+
+@app.route('/api/regenerate-qr', methods=['POST'])
+def regenerate_qr():
+    # Barkod kaybolursa/şüphelenilirse yenilemek için.
+    db = con()
+    p = get_logged_person(db)
+    if not p:
+        db.close()
+        return jsonify(status='error', message='Oturum geçersiz')
+    secret = make_qr_secret()
+    db.execute('UPDATE personnel SET qr_secret=? WHERE id=?', (secret, p['id']))
+    db.commit()
+    out = jsonify(status='ok', message='Yeni kişisel barkod oluşturuldu', qr_text=qr_text(p['id'], secret))
+    db.close()
+    return out
+
+
+@app.route('/api/qr/verify', methods=['POST'])
+def verify_qr():
+    db = con()
+    logged = get_logged_person(db)
+    if not logged:
+        db.close()
+        return jsonify(status='error', message='Oturum geçersiz')
+
+    action = request.form.get('action', 'entry').strip()
+    qr_raw = request.form.get('qr_text', '').strip()
+    person_id, qr_secret = extract_qr(qr_raw)
+
+    if action not in ('entry', 'exit'):
+        db.close()
+        return jsonify(status='error', message='Geçersiz işlem')
+    if not person_id or not qr_secret:
+        db.close()
+        return jsonify(status='error', message='Geçersiz barkod. Eski ID barkodları kabul edilmez.')
+
+    # En önemli güvenlik: okutulan barkod giriş yapan kullanıcıya ait mi?
+    if int(logged['id']) != int(person_id):
+        db.close()
+        return jsonify(status='error', message='Bu barkod bu kullanıcıya ait değil')
+
+    owner = db.execute('SELECT * FROM personnel WHERE id=? AND qr_secret=? AND active=1', (person_id, qr_secret)).fetchone()
+    if not owner:
+        db.close()
+        return jsonify(status='error', message='Barkod token hatalı veya iptal edilmiş')
+
+    db.execute('INSERT INTO attendance (person_id, action, created_at) VALUES (?,?,?)', (person_id, action, now()))
+    db.execute('INSERT INTO notifications (person_id, event_type, message, created_at) VALUES (?,?,?,?)',
+               (person_id, 'QR', 'Giriş kaydedildi' if action == 'entry' else 'Çıkış kaydedildi', now()))
+    db.commit()
+    db.close()
+    return jsonify(status='ok', message='Giriş kaydedildi' if action == 'entry' else 'Çıkış kaydedildi')
+
+
+@app.route('/api/employee-advances')
+def employee_advances():
+    db = con()
+    p = get_logged_person(db)
+    if not p:
+        db.close()
+        return jsonify(status='error', advances=[])
+    db.close()
+    return jsonify(status='ok', advances=[])
+
+
+@app.route('/api/employee-leave-request', methods=['POST'])
+def employee_leave_request():
+    db = con()
+    p = get_logged_person(db)
+    if not p:
+        db.close()
+        return jsonify(status='error', message='Oturum geçersiz')
+    db.execute('INSERT INTO leave_requests (person_id,start_date,end_date,note,created_at) VALUES (?,?,?,?,?)',
+               (p['id'], request.form.get('start_date',''), request.form.get('end_date',''), request.form.get('note',''), now()))
+    db.commit()
+    db.close()
+    return jsonify(status='ok', message='İzin talebi gönderildi')
+
+
+@app.route('/api/employee-notifications')
+def employee_notifications():
+    db = con()
+    p = get_logged_person(db)
+    if not p:
+        db.close()
+        return jsonify(status='error', notifications=[])
+    rows = db.execute('SELECT event_type,message,created_at FROM notifications WHERE person_id=? ORDER BY id DESC LIMIT 30', (p['id'],)).fetchall()
+    out = [dict(r) for r in rows]
+    db.close()
+    return jsonify(status='ok', notifications=out)
+
+
+# Eski uygulamalar bozulmasın diye bırakıldı; güvenli kullanım için /api/qr/verify kullanın.
+@app.route('/api/entry', methods=['POST'])
+def legacy_entry():
+    return jsonify(status='error', message='Güvenlik için eski ID ile giriş kapatıldı. /api/qr/verify kullanın.')
+
+@app.route('/api/exit', methods=['POST'])
+def legacy_exit():
+    return jsonify(status='error', message='Güvenlik için eski ID ile çıkış kapatıldı. /api/qr/verify kullanın.')
+
+
+init_db()
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
